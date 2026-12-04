@@ -8,6 +8,13 @@ sites that have produced usable listings are tried first. ``tvtv.us`` is skipped
 because its guide requests answer 404. Channels that come back with no programmes
 are retried on the next site. A fallback feed is relabeled with the playlist
 tvg-id so players can match the m3u.
+
+Show descriptions are kept as ``<desc>``. The grabber stores most poster URLs on
+the ``image`` field, and its XML writer emits those as ``<image>`` rather than the
+``<icon src>`` element IPTV players read. Each programme is normalized so the
+first usable poster becomes ``<icon>``. Channels that are still missing
+descriptions or posters are filled from another exact feed of the same channel
+when that source has them, matched on title and start time.
 """
 
 from __future__ import annotations
@@ -40,6 +47,20 @@ PREFERRED_SITES = [
 ]
 # Guide requests to tvtv.us have been returning 404, so never select it.
 EXCLUDED_SITES = {"tvtv.us"}
+# Exact-feed sources used only to fill descriptions and posters the first
+# successful listing left blank. Order here does not change the schedule.
+ENRICH_SITES = ("plex.tv", "tvpassport.com", "mi.tv", "gatotv.com")
+# Enrich a channel when fewer than this share of its programmes have the field.
+ENRICH_BELOW = 0.5
+ENRICH_WINDOW_SEC = 45 * 60
+PLACEHOLDER_MARKERS = (
+    "blank_photos",
+    "/placeholder",
+    "no-image",
+    "noimage",
+    "noposter",
+    "transparent.gif",
+)
 
 PREFERRED_LANG = {"us": "en", "mx": "es"}
 PLAYLISTS = {
@@ -313,11 +334,296 @@ def parse_guide(path: Path) -> tuple[dict[str, ET.Element], dict[str, list[ET.El
         else:
             channel_id = copied.get("channel") or ""
             if channel_id:
+                normalize_programme(copied)
                 programmes[channel_id].append(copied)
         elem.clear()
         if root is not None:
             root.clear()
     return channels, programmes
+
+
+def canonical_cover_url(url: str) -> str | None:
+    value = (url or "").strip()
+    if value.startswith("//"):
+        value = "https:" + value
+    lowered = value.lower()
+    if not lowered.startswith(("http://", "https://")):
+        return None
+    if any(marker in lowered for marker in PLACEHOLDER_MARKERS):
+        return None
+    return value
+
+
+def programme_has_desc(programme: ET.Element) -> bool:
+    return any(child.tag == "desc" and (child.text or "").strip() for child in programme)
+
+
+def programme_cover_url(programme: ET.Element) -> str | None:
+    for child in programme:
+        if child.tag != "icon":
+            continue
+        url = canonical_cover_url(child.get("src") or "")
+        if url:
+            return url
+    return None
+
+
+def programme_title(programme: ET.Element) -> str:
+    for child in programme:
+        if child.tag == "title" and (child.text or "").strip():
+            return " ".join(child.text.split()).casefold()
+    return ""
+
+
+def programme_start(programme: ET.Element) -> datetime | None:
+    raw = programme.get("start") or ""
+    try:
+        return datetime.strptime(raw[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _insert_after(programme: ET.Element, tags: set[str], element: ET.Element) -> None:
+    insert_at = len(list(programme))
+    for index, child in enumerate(list(programme)):
+        if child.tag in tags:
+            insert_at = index + 1
+    programme.insert(insert_at, element)
+
+
+def normalize_programme(programme: ET.Element) -> None:
+    """Keep descriptions and expose one poster as a programme ``<icon>``."""
+    icon_urls: list[str] = []
+    image_urls: list[str] = []
+    for child in list(programme):
+        if child.tag == "icon":
+            url = canonical_cover_url(child.get("src") or "")
+            if url:
+                icon_urls.append(url)
+            programme.remove(child)
+        elif child.tag == "image":
+            url = canonical_cover_url(child.text or "") or canonical_cover_url(child.get("src") or "")
+            if url:
+                image_urls.append(url)
+            programme.remove(child)
+        elif child.tag == "desc":
+            text = " ".join((child.text or "").split())
+            if text:
+                child.text = text
+            else:
+                programme.remove(child)
+    chosen = next(iter(icon_urls), None) or next(iter(image_urls), None)
+    if not chosen:
+        return
+    _insert_after(programme, {"title", "sub-title", "desc"}, ET.Element("icon", {"src": chosen}))
+
+
+def coverage_ratio(programmes: list[ET.Element], predicate) -> float:
+    if not programmes:
+        return 1.0
+    return sum(1 for programme in programmes if predicate(programme)) / len(programmes)
+
+
+def metadata_gap(programmes: list[ET.Element]) -> bool:
+    return (
+        coverage_ratio(programmes, programme_has_desc) < ENRICH_BELOW
+        or coverage_ratio(programmes, programme_cover_url) < ENRICH_BELOW
+    )
+
+
+def enrichment_source(
+    choices: list[SourceChannel], used_site: str, tvg_id: str
+) -> SourceChannel | None:
+    for source in choices:
+        if source.site == used_site or source.site not in ENRICH_SITES:
+            continue
+        if source.xmltv_id != tvg_id:
+            continue
+        return source
+    return None
+
+
+def index_donors(programmes: list[ET.Element]) -> dict[str, list[ET.Element]]:
+    by_title: dict[str, list[ET.Element]] = defaultdict(list)
+    for programme in programmes:
+        title = programme_title(programme)
+        if title:
+            by_title[title].append(programme)
+    return by_title
+
+
+def matching_donor(
+    target: ET.Element, by_title: dict[str, list[ET.Element]]
+) -> ET.Element | None:
+    title = programme_title(target)
+    if not title:
+        return None
+    start = programme_start(target)
+    best: ET.Element | None = None
+    best_delta: float | None = None
+    for donor in by_title.get(title, []):
+        donor_start = programme_start(donor)
+        if start is None or donor_start is None:
+            continue
+        delta = abs((donor_start - start).total_seconds())
+        if delta <= ENRICH_WINDOW_SEC and (best_delta is None or delta < best_delta):
+            best = donor
+            best_delta = delta
+    return best
+
+
+def fill_missing_metadata(target: ET.Element, donor: ET.Element) -> tuple[int, int]:
+    """Copy a description and poster onto ``target`` only where it lacks them."""
+    filled_desc = 0
+    filled_icon = 0
+    if not programme_has_desc(target):
+        for child in donor:
+            if child.tag == "desc" and (child.text or "").strip():
+                _insert_after(target, {"title", "sub-title"}, ET.fromstring(ET.tostring(child)))
+                filled_desc = 1
+                break
+    if not programme_cover_url(target):
+        url = programme_cover_url(donor)
+        if url:
+            _insert_after(
+                target,
+                {"title", "sub-title", "desc"},
+                ET.Element("icon", {"src": url}),
+            )
+            filled_icon = 1
+    return filled_desc, filled_icon
+
+
+def prefer_plex_show_artwork(epg_dir: Path) -> None:
+    """Point the plex.tv grabber at per-programme art instead of a channel still.
+
+    ``item.thumb`` is often one vertical image repeated for the whole channel.
+    ``Image`` entries of type ``coverArt``, then ``item.art``, are the show poster.
+    """
+    path = epg_dir / "sites" / "plex.tv" / "plex.tv.config.js"
+    needle = "image: item.thumb || item.grandparentThumb || null,"
+    helper = """function pickProgrammeImage(item) {
+  const images = Array.isArray(item.Image) ? item.Image : []
+  const cover = images.find(image => image && image.type === 'coverArt' && image.url)
+  if (cover) return cover.url
+  if (item.art) return item.art
+  return item.thumb || item.grandparentThumb || null
+}
+
+"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        print(f"could not read {path}: {error}", file=sys.stderr)
+        return
+    if "function pickProgrammeImage" in text:
+        return
+    if needle not in text or "function parseCategories" not in text:
+        print("plex.tv parser layout changed; leaving its image field unchanged", flush=True)
+        return
+    text = text.replace(needle, "image: pickProgrammeImage(item),", 1)
+    text = text.replace("function parseCategories", helper + "function parseCategories", 1)
+    try:
+        path.write_text(text, encoding="utf-8")
+    except OSError as error:
+        print(f"could not update {path}: {error}", file=sys.stderr)
+        return
+    print("plex.tv: using per-programme cover art", flush=True)
+
+
+def enrich_metadata(
+    epg_dir: Path,
+    work: Path,
+    grabbed_by_id: dict[str, GrabbedChannel],
+    candidates: dict[str, list[SourceChannel]],
+    playlist: list[PlaylistChannel],
+    days: int,
+    max_connections: int,
+    timeout_ms: int,
+    grab_timeout_sec: int,
+) -> dict[str, int]:
+    batch: list[tuple[PlaylistChannel, SourceChannel]] = []
+    gaps = 0
+    for channel in playlist:
+        grabbed = grabbed_by_id.get(channel.tvg_id)
+        if grabbed is None or not metadata_gap(grabbed.programmes):
+            continue
+        gaps += 1
+        source = enrichment_source(candidates.get(channel.tvg_id, []), grabbed.site, channel.tvg_id)
+        if source is None:
+            continue
+        batch.append((channel, source))
+    stats = {"channels": 0, "descriptions_filled": 0, "icons_filled": 0}
+    if not batch:
+        if gaps:
+            print(
+                f"enrichment: {gaps} channels are missing descriptions or posters "
+                "and have no exact-feed source to fill them",
+                flush=True,
+            )
+        else:
+            print("enrichment: grabbed channels already include descriptions and posters", flush=True)
+        return stats
+    by_site: dict[str, list[tuple[PlaylistChannel, SourceChannel]]] = defaultdict(list)
+    for row in batch:
+        by_site[row[1].site].append(row)
+    print(
+        f"enrichment: {len(batch)} channels across {len(by_site)} sites",
+        flush=True,
+    )
+    for site, rows in sorted(by_site.items(), key=lambda item: site_rank(item[0])):
+        channels_file = work / f"enrich-{site}.channels.xml"
+        output_file = work / f"enrich-{site}.xml"
+        write_channels_xml(channels_file, rows)
+        print(f"enrichment: grabbing {len(rows)} channels from {site}", flush=True)
+        code = run_grab(
+            epg_dir,
+            channels_file,
+            output_file,
+            days,
+            max_connections,
+            timeout_ms,
+            grab_timeout_sec,
+        )
+        parsed = None
+        if code == 0 and output_file.is_file() and output_file.stat().st_size > 0:
+            try:
+                parsed = parse_guide(output_file)
+            except ET.ParseError as error:
+                print(f"{site} enrichment guide did not parse: {error}", file=sys.stderr)
+        if parsed is None:
+            print(f"{site} enrichment grab failed (exit {code})", file=sys.stderr)
+            continue
+        _channel_elems, programme_elems = parsed
+        filled_desc = 0
+        filled_icon = 0
+        touched = 0
+        for playlist_channel, _source in rows:
+            grabbed = grabbed_by_id.get(playlist_channel.tvg_id)
+            donors = programme_elems.get(playlist_channel.tvg_id, [])
+            if grabbed is None or not donors:
+                continue
+            by_title = index_donors(donors)
+            channel_filled = False
+            for programme in grabbed.programmes:
+                donor = matching_donor(programme, by_title)
+                if donor is None:
+                    continue
+                desc_n, icon_n = fill_missing_metadata(programme, donor)
+                filled_desc += desc_n
+                filled_icon += icon_n
+                channel_filled = channel_filled or bool(desc_n or icon_n)
+            if channel_filled:
+                touched += 1
+        stats["channels"] += touched
+        stats["descriptions_filled"] += filled_desc
+        stats["icons_filled"] += filled_icon
+        print(
+            f"{site}: filled {filled_desc} descriptions and {filled_icon} posters "
+            f"on {touched}/{len(rows)} channels",
+            flush=True,
+        )
+    return stats
 
 
 def retitle(channel_elem: ET.Element, name: str) -> ET.Element:
@@ -415,8 +721,10 @@ def build(args: argparse.Namespace) -> int:
     crashed_sites: set[str] = set()
     passes_run = 0
 
+    enrich_stats = {"channels": 0, "descriptions_filled": 0, "icons_filled": 0}
     with tempfile.TemporaryDirectory(prefix=f"epg-{args.country}-") as tmp:
         work = Path(tmp)
+        prefer_plex_show_artwork(Path(args.epg_dir))
         for pass_number in range(1, args.max_passes + 1):
             batch: list[tuple[PlaylistChannel, SourceChannel]] = []
             for channel in playlist:
@@ -487,15 +795,37 @@ def build(args: argparse.Namespace) -> int:
                     filled += 1
                 print(f"{site}: {filled}/{len(rows)} channels with programmes", flush=True)
 
+        if grabbed_by_id:
+            enrich_stats = enrich_metadata(
+                Path(args.epg_dir),
+                work,
+                grabbed_by_id,
+                candidates,
+                playlist,
+                args.days,
+                args.max_connections,
+                args.timeout_ms,
+                min(args.grab_timeout, 20 * 60),
+            )
+
     grabbed = list(grabbed_by_id.values())
     programme_count = sum(len(item.programmes) for item in grabbed)
+    with_desc = sum(
+        1 for item in grabbed for programme in item.programmes if programme_has_desc(programme)
+    )
+    with_icon = sum(
+        1 for item in grabbed for programme in item.programmes if programme_cover_url(programme)
+    )
     summary = {
         "country": args.country,
         "playlist_channels": len(playlist),
         "matched_channels": matched,
         "channels_with_programmes": len(grabbed),
         "programmes": programme_count,
+        "programmes_with_desc": with_desc,
+        "programmes_with_icon": with_icon,
         "passes": passes_run,
+        "enrichment": enrich_stats,
         "sites": summarize(grabbed),
     }
     print(json.dumps(summary, indent=2), flush=True)
@@ -511,8 +841,11 @@ def build(args: argparse.Namespace) -> int:
         return 2
 
     write_gzip(output, grabbed)
+    desc_pct = 100 * with_desc / programme_count if programme_count else 0
+    icon_pct = 100 * with_icon / programme_count if programme_count else 0
     print(
-        f"wrote {output} ({len(grabbed)} channels, {programme_count} programmes)",
+        f"wrote {output} ({len(grabbed)} channels, {programme_count} programmes, "
+        f"{with_desc} with desc ({desc_pct:.1f}%), {with_icon} with icon ({icon_pct:.1f}%))",
         flush=True,
     )
     return 0
@@ -568,6 +901,98 @@ def self_test() -> int:
     )
     assert [channel.tvg_id for channel in playlist] == ["CNN.us@SD"]
     assert playlist[0].name == "CNN"
+
+    poster = ET.fromstring(
+        '<programme start="20261204010000 +0000" stop="20261204020000 +0000" channel="CNN.us@SD">'
+        "<title>News</title>"
+        "<desc>  Evening report. </desc>"
+        "<category>News</category>"
+        "<image>https://cdn.example.com/poster.jpg</image>"
+        '<rating system="MPA"><value>TV-G</value>'
+        '<icon src="https://cdn.example.com/rating.png"/></rating>'
+        "</programme>"
+    )
+    normalize_programme(poster)
+    icons = [child for child in poster if child.tag == "icon"]
+    assert len(icons) == 1 and icons[0].get("src") == "https://cdn.example.com/poster.jpg", icons
+    assert poster.find("image") is None
+    assert poster.findtext("desc") == "Evening report."
+    assert poster.find("rating/icon").get("src") == "https://cdn.example.com/rating.png"
+    assert list(poster)[0].tag == "title"
+    assert list(poster)[1].tag == "desc"
+    assert list(poster)[2].tag == "icon"
+
+    preferred = ET.fromstring(
+        '<programme start="20261204010000 +0000" stop="20261204020000 +0000" channel="X">'
+        "<title>Show</title>"
+        '<icon src="https://cdn.example.com/real.jpg"/>'
+        "<image>https://cdn.example.com/other.jpg</image>"
+        "</programme>"
+    )
+    normalize_programme(preferred)
+    assert preferred.find("icon").get("src") == "https://cdn.example.com/real.jpg"
+    assert preferred.find("image") is None
+
+    blank = ET.fromstring(
+        '<programme start="20261204010000 +0000" stop="20261204020000 +0000" channel="X">'
+        "<title>Show</title>"
+        "<desc>   </desc>"
+        "<image>https://media.example.com/blank_photos/150x200.jpg</image>"
+        "<image>//cdn.example.com/kept.jpg</image>"
+        "</programme>"
+    )
+    normalize_programme(blank)
+    assert blank.find("desc") is None
+    assert blank.find("icon").get("src") == "https://cdn.example.com/kept.jpg"
+
+    target = ET.fromstring(
+        '<programme start="20261204120000 +0000" stop="20261204130000 +0000" channel="AztecaUno.mx@SD">'
+        "<title>Noticias</title>"
+        "</programme>"
+    )
+    donor = ET.fromstring(
+        '<programme start="20261204121500 +0000" stop="20261204133000 +0000" channel="AztecaUno.mx@SD">'
+        '<title>Noticias</title><desc lang="es">Resumen del dia.</desc>'
+        '<icon src="https://cdn.example.com/azteca.jpg"/>'
+        "</programme>"
+    )
+    far = ET.fromstring(
+        '<programme start="20261204220000 +0000" stop="20261204230000 +0000" channel="AztecaUno.mx@SD">'
+        "<title>Noticias</title><desc>Later bulletin.</desc>"
+        '<icon src="https://cdn.example.com/later.jpg"/>'
+        "</programme>"
+    )
+    assert matching_donor(target, index_donors([far, donor])) is donor
+    filled_desc, filled_icon = fill_missing_metadata(target, donor)
+    assert (filled_desc, filled_icon) == (1, 1)
+    assert target.findtext("desc") == "Resumen del dia."
+    assert target.find("icon").get("src") == "https://cdn.example.com/azteca.jpg"
+    again_desc, again_icon = fill_missing_metadata(target, far)
+    assert (again_desc, again_icon) == (0, 0)
+    assert target.findtext("desc") == "Resumen del dia."
+
+    choices = [
+        SourceChannel("i.mjh.nz", "Plex/us#1", "en", "Movies.us@SD", "Movies"),
+        SourceChannel("plex.tv", "grid-1", "en", "Movies.us@SD", "Movies"),
+        SourceChannel("mi.tv", "hn#movies", "es", "Movies.us@East", "Movies East"),
+    ]
+    picked = enrichment_source(choices, "i.mjh.nz", "Movies.us@SD")
+    assert picked is not None and picked.site == "plex.tv" and picked.site_id == "grid-1"
+    assert enrichment_source(choices, "plex.tv", "Movies.us@SD") is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "sites" / "plex.tv" / "plex.tv.config.js"
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            "image: item.thumb || item.grandparentThumb || null,\nfunction parseCategories(item) {\n  return []\n}\n",
+            encoding="utf-8",
+        )
+        prefer_plex_show_artwork(Path(tmp))
+        updated = config.read_text(encoding="utf-8")
+        assert "pickProgrammeImage" in updated
+        assert "image: pickProgrammeImage(item)," in updated
+        prefer_plex_show_artwork(Path(tmp))
+        assert config.read_text(encoding="utf-8").count("function pickProgrammeImage") == 1
 
     print("self-test ok")
     return 0

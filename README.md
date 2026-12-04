@@ -9,7 +9,7 @@ Daily XMLTV programme guides for the [iptv-org](https://github.com/iptv-org/iptv
 
 Paste a guide URL into an IPTV player as the XMLTV / EPG source for that playlist. Each file holds 3 days of listings.
 
-The guides are rebuilt every day at 06:00 UTC. GitHub Actions clones [iptv-org/epg](https://github.com/iptv-org/epg), maps playlist channels onto that grabber's `sites/*/*.channels.xml` sources, and runs `npm run grab` with `--gzip`, `--days`, and `--maxConnections`. Listings are merged into one file per country and published by force-pushing a single commit to the orphan `guides` branch (the files are not stored on `main`). If a country build produces no channels, the previous file on `guides` is left in place and that workflow run fails.
+The guides are rebuilt every day at 06:00 UTC. GitHub Actions clones [iptv-org/epg](https://github.com/iptv-org/epg), maps playlist channels onto that grabber's `sites/*/*.channels.xml` sources, and runs `npm run grab` with `--gzip`, `--days`, and `--maxConnections`. Listings are merged into one file per country. Show descriptions are kept as `<desc>`. Poster URLs the grabber writes as `<image>` are rewritten to `<icon src>` on each `<programme>`, which is the element IPTV players use for cover art. When a listing is still missing a description or a poster, the build copies them from another source of the same channel feed, matched by title and start time. Guides are published by force-pushing a single commit to the orphan `guides` branch (the files are not stored on `main`). If a country build produces no channels, or the guide is not well-formed XML with descriptions and programme icons, the previous file on `guides` is left in place and that workflow run fails.
 
 ## Run a build manually
 
